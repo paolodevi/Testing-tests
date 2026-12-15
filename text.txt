@@ -1,17 +1,251 @@
-% plot_stl.m
-filename = 'model.stl';   % <-- your STL file
+function res = readAdamsRes(file, varargin)
+%READADAMSRES  Read an Adams .res (XML-style) result file into MATLAB.
+%
+%   res = readAdamsRes('myRun')            % '.res' is added if missing
+%   res = readAdamsRes('C:\runs\myRun.res')
+%   res = readAdamsRes(file, 'EntityAttribute', 'objectName')
+%   res = readAdamsRes(file, 'Verbose', false)
+%
+% Output (struct):
+%   res.data    nested struct,  res.data.<Entity>.<Component>  -> [nSteps x 1]
+%   res.table   table with one column per variable, named <Entity>_<Component>
+%   res.info    file, nSteps, nVars, per-variable lists (entity, component,
+%               unit, field names), step types found, raw entity attributes
+%
+% File layout assumed (inferred from the previous File Exchange reader):
+%   - a text header with one <Entity ...> line followed by its
+%     <Component ...> lines, repeated for every entity;
+%   - then one <Step ...> ... </Step> block per output step, each holding
+%     numbers in the same order as the Component lines of the header.
+%
+% Notes
+%   - Names are made valid and unique, so nothing is silently overwritten.
+%   - 'EntityAttribute' chooses which attribute of the <Entity> tag is used
+%     as the entity name (default 'name'). With Verbose on, the attributes
+%     found on the first entity are printed so you can pick another one.
+%   - The numeric part is read in chunks, so large files are fine.
 
-% Read STL (requires R2018b+; stlread returns a triangulation object)
-TR = stlread(filename);
+t0 = tic;
 
-figure('Color','w');
-trisurf(TR, 'FaceColor',[0.7 0.75 0.85], 'EdgeColor','none', ...
-        'FaceLighting','gouraud', 'SpecularStrength',0.3);
+% ---------------------------------------------------------------- inputs
+p = inputParser;
+p.addRequired('file', @(x) ischar(x) || (isstring(x) && isscalar(x)));
+p.addParameter('EntityAttribute', 'name', @(x) ischar(x) || (isstring(x) && isscalar(x)));
+p.addParameter('Verbose', true, @(x) islogical(x) || isnumeric(x));
+p.parse(file, varargin{:});
+file     = char(p.Results.file);
+entAttr  = char(p.Results.EntityAttribute);
+verbose  = logical(p.Results.Verbose);
 
-axis equal; grid on;
-xlabel('X'); ylabel('Y'); zlabel('Z');
-view(3);
-camlight headlight;
-lighting gouraud;
-title(filename, 'Interpreter','none');
-rotate3d on;
+[~, ~, ext] = fileparts(file);
+if isempty(ext)
+    file = [file '.res'];
+end
+if exist(file, 'file') ~= 2
+    error('readAdamsRes:fileNotFound', 'File not found: %s', file);
+end
+
+fid = fopen(file, 'r');
+if fid < 0
+    error('readAdamsRes:cannotOpen', 'Could not open: %s', file);
+end
+closer = onCleanup(@() fclose(fid));
+
+% ---------------------------------------------------------------- header
+entRawName = {};      % one per entity
+entAttrs   = {};      % attribute struct per entity
+cEnt  = zeros(0, 1);  % entity index of each component
+cName = {};           % component names
+cUnit = {};           % component units
+foundStep = false;
+stepTypes = {};
+nStepTags = 0;
+
+while true
+    ln = fgetl(fid);
+    if ~ischar(ln), break; end
+
+    if ~isempty(regexp(ln, '^\s*<Step[\s>]', 'once'))
+        foundStep = true;
+        nStepTags = 1;
+        stepTypes = [stepTypes, getStepTypes(ln)];  %#ok<AGROW>
+        break
+    elseif ~isempty(regexp(ln, '^\s*<Entity[\s>]', 'once'))
+        a = parseAttrs(ln);
+        entAttrs{end+1} = a;                                   %#ok<AGROW>
+        nm = getAttr(a, entAttr, '');
+        if isempty(nm), nm = getAttr(a, 'name', ''); end
+        if isempty(nm), nm = sprintf('Entity%d', numel(entAttrs)); end
+        entRawName{end+1} = nm;                                %#ok<AGROW>
+    elseif ~isempty(regexp(ln, '^\s*<Component[\s>]', 'once'))
+        if isempty(entAttrs)      % component before any entity: park it
+            entAttrs{1} = struct();
+            entRawName{1} = 'Unassigned';
+        end
+        a = parseAttrs(ln);
+        cEnt(end+1, 1)  = numel(entAttrs);                     %#ok<AGROW>
+        cName{end+1, 1} = getAttr(a, 'name', sprintf('Var%d', numel(cEnt))); %#ok<AGROW>
+        cUnit{end+1, 1} = getAttr(a, 'unit', '');              %#ok<AGROW>
+    end
+end
+
+nVars = numel(cName);
+if nVars == 0
+    error('readAdamsRes:noComponents', ...
+        'No <Component ...> lines found in the header of %s.', file);
+end
+if ~foundStep
+    error('readAdamsRes:noSteps', ...
+        'Header found (%d variables) but no <Step ...> block follows.', nVars);
+end
+
+if verbose
+    fprintf('Header: %d entities, %d variables.\n', numel(entAttrs), nVars);
+    fn = fieldnames(entAttrs{1});
+    fprintf('  Entity attributes available (first entity): %s\n', strjoin(fn.', ', '));
+    fprintf('  Entity name taken from attribute "%s". Use ''EntityAttribute'' to change.\n', entAttr);
+end
+
+% ---------------------------------------------------------------- data
+chunkChars = 16e6;
+parts = {};
+carry = '';
+while ~feof(fid)
+    buf = [carry, fread(fid, chunkChars, '*char')'];
+    k = find(buf == '>', 1, 'last');       % cut right after a complete tag,
+    if isempty(k)                          % so no number/tag is ever split
+        carry = buf;
+        continue
+    end
+    carry = buf(k+1:end);
+    body = buf(1:k);
+    nStepTags = nStepTags + numel(regexp(body, '<Step[\s>]'));
+    stepTypes = [stepTypes, getStepTypes(body)];                %#ok<AGROW>
+    parts{end+1} = scanNumbers(body);                           %#ok<AGROW>
+end
+if ~isempty(strtrim(carry))
+    parts{end+1} = scanNumbers(carry);
+end
+v = vertcat(parts{:});
+clear parts
+
+if isempty(v)
+    error('readAdamsRes:noData', 'No numeric data found after the header.');
+end
+
+nSteps = floor(numel(v) / nVars);
+if mod(numel(v), nVars) ~= 0
+    warning('readAdamsRes:ragged', ...
+        ['%d values is not a multiple of %d variables. The last incomplete ' ...
+         'step (%d values) is dropped. Truncated run, or the header does not ' ...
+         'list every variable.'], numel(v), nVars, mod(numel(v), nVars));
+end
+X = reshape(v(1:nSteps*nVars), nVars, nSteps).';   % [nSteps x nVars]
+clear v
+
+stepTypes = unique(stepTypes);
+if nStepTags ~= nSteps
+    warning('readAdamsRes:stepMismatch', ...
+        ['Found %d <Step> blocks but %d x %d values give %d steps. ' ...
+         'The file may mix several step types (%s).'], ...
+        nStepTags, nVars, nSteps, nSteps, strjoin(stepTypes, ', '));
+end
+
+% ---------------------------------------------------------------- names
+nEnt = numel(entAttrs);
+if numel(unique(entRawName)) < nEnt
+    warning('readAdamsRes:dupEntity', ...
+        'Some entities share the same name; suffixes _1, _2... were added.');
+end
+entField = uniqueNames(entRawName);
+
+compField = cell(nVars, 1);
+for e = 1:nEnt
+    idx = find(cEnt == e);
+    if ~isempty(idx)
+        compField(idx) = uniqueNames(cName(idx));
+    end
+end
+
+% ---------------------------------------------------------------- output
+data = struct();
+for k = 1:nVars
+    data.(entField{cEnt(k)}).(compField{k}) = X(:, k);
+end
+
+varNames = uniqueNames(strcat(entField(cEnt), '_', compField));
+T = array2table(X, 'VariableNames', varNames(:).');
+try
+    T.Properties.VariableUnits = cUnit(:).';
+catch
+    % older releases: units simply stay in res.info
+end
+
+res.data  = data;
+res.table = T;
+res.info  = struct( ...
+    'file',            file, ...
+    'nSteps',          nSteps, ...
+    'nVars',           nVars, ...
+    'entityOfVar',     {entField(cEnt)}, ...
+    'componentOfVar',  {compField}, ...
+    'tableName',       {varNames(:)}, ...
+    'unit',            {cUnit}, ...
+    'stepTypes',       {stepTypes}, ...
+    'entityAttributes',{entAttrs});
+
+if verbose
+    fprintf('Read %d steps x %d variables in %.2f s.\n', nSteps, nVars, toc(t0));
+end
+end
+
+
+% ======================================================== local functions
+function a = parseAttrs(line)
+% All  key="value"  pairs of one tag line -> struct
+tok = regexp(line, '([\w:.-]+)\s*=\s*"([^"]*)"', 'tokens');
+a = struct();
+for i = 1:numel(tok)
+    a.(matlab.lang.makeValidName(tok{i}{1})) = tok{i}{2};
+end
+end
+
+function s = getAttr(a, key, fallback)
+key = matlab.lang.makeValidName(key);
+if isfield(a, key) && ~isempty(a.(key))
+    s = a.(key);
+else
+    s = fallback;
+end
+end
+end
+
+function t = getStepTypes(txt)
+tok = regexp(txt, '<Step\b[^>]*?\btype\s*=\s*"([^"]*)"', 'tokens');
+t = [tok{:}];
+if isempty(t), t = {}; end
+end
+
+function v = scanNumbers(txt)
+% Strip tags, then read every number in one go
+s = regexprep(txt, '<[^>]*>', ' ');
+[v, ~, ~, nxt] = sscanf(s, '%f');
+if ~isempty(strtrim(s(min(nxt, numel(s)+1):end)))
+    % try Fortran-style exponents (1.0D+00) before giving up
+    s = regexprep(s, '(\d)[dD]([+-]?\d)', '$1e$2');
+    [v, ~, ~, nxt] = sscanf(s, '%f');
+    rest = strtrim(s(min(nxt, numel(s)+1):end));
+    if ~isempty(rest)
+        error('readAdamsRes:parse', ...
+            'Could not read a number near: "%s"', rest(1:min(40, numel(rest))));
+    end
+end
+end
+
+function out = uniqueNames(raw)
+% valid MATLAB identifiers, unique, within namelengthmax
+raw = raw(:);
+nm = matlab.lang.makeValidName(raw);
+nm = cellfun(@(s) s(1:min(end, namelengthmax)), nm, 'UniformOutput', false);
+out = matlab.lang.makeUniqueStrings(nm, {}, namelengthmax);
+end
