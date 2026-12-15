@@ -1,208 +1,286 @@
-function res = readAdamsRes(file, varargin)
-%READADAMSRES  Read an Adams .res (XML-style) result file into MATLAB.
+function d = diagnoseAdamsRes(file, varargin)
+%DIAGNOSEADAMSRES  Explain why readAdamsRes warns about a .res file.
 %
-%   res = readAdamsRes('myRun')            % '.res' is added if missing
-%   res = readAdamsRes('C:\runs\myRun.res')
-%   res = readAdamsRes(file, 'EntityAttribute', 'objectName')
-%   res = readAdamsRes(file, 'Verbose', false)
+%   d = diagnoseAdamsRes('myRun')
+%   d = diagnoseAdamsRes('myRun', 'EntityAttribute', 'name', 'Plot', true)
 %
-% Output (struct):
-%   res.data    nested struct,  res.data.<Entity>.<Component>  -> [nSteps x 1]
-%   res.table   table with one column per variable, named <Entity>_<Component>
-%   res.info    file, nSteps, nVars, per-variable lists (entity, component,
-%               unit, field names), step types found, raw entity attributes
+% It counts how many numbers each <Step> block really contains and compares
+% that with the number of <Component> lines in the header. It then prints a
+% report saying what is missing (or extra), where, and which variables are
+% affected. Nothing is modified.
 %
-% File layout assumed (inferred from the previous File Exchange reader):
-%   - a text header with one <Entity ...> line followed by its
-%     <Component ...> lines, repeated for every entity;
-%   - then one <Step ...> ... </Step> block per output step, each holding
-%     numbers in the same order as the Component lines of the header.
-%
-% Notes
-%   - Names are made valid and unique, so nothing is silently overwritten.
-%   - 'EntityAttribute' chooses which attribute of the <Entity> tag is used
-%     as the entity name (default 'name'). With Verbose on, the attributes
-%     found on the first entity are printed so you can pick another one.
-%   - The numeric part is read in chunks, so large files are fine.
+% Output struct d: nVars, nBlocks, counts (values per block), stepTypes,
+% blockType, firstValue, lastValue, badBlocks, verdict, header info.
 
 t0 = tic;
 
-% ---------------------------------------------------------------- inputs
 p = inputParser;
 p.addRequired('file', @(x) ischar(x) || (isstring(x) && isscalar(x)));
 p.addParameter('EntityAttribute', 'name', @(x) ischar(x) || (isstring(x) && isscalar(x)));
-p.addParameter('Verbose', true, @(x) islogical(x) || isnumeric(x));
+p.addParameter('Plot', false, @(x) islogical(x) || isnumeric(x));
 p.parse(file, varargin{:});
-file     = char(p.Results.file);
-entAttr  = char(p.Results.EntityAttribute);
-verbose  = logical(p.Results.Verbose);
+file    = char(p.Results.file);
+entAttr = char(p.Results.EntityAttribute);
+doPlot  = logical(p.Results.Plot);
 
 [~, ~, ext] = fileparts(file);
-if isempty(ext)
-    file = [file '.res'];
-end
+if isempty(ext), file = [file '.res']; end
 if exist(file, 'file') ~= 2
-    error('readAdamsRes:fileNotFound', 'File not found: %s', file);
+    error('diagnoseAdamsRes:fileNotFound', 'File not found: %s', file);
 end
-
 fid = fopen(file, 'r');
-if fid < 0
-    error('readAdamsRes:cannotOpen', 'Could not open: %s', file);
-end
+if fid < 0, error('diagnoseAdamsRes:cannotOpen', 'Could not open: %s', file); end
 closer = onCleanup(@() fclose(fid));
 
-% ---------------------------------------------------------------- header
-entRawName = {};      % one per entity
-entAttrs   = {};      % attribute struct per entity
-cEnt  = zeros(0, 1);  % entity index of each component
-cName = {};           % component names
-cUnit = {};           % component units
-foundStep = false;
-stepTypes = {};
-nStepTags = 0;
-
+%% ------------------------------------------------------------- header
+entNames = {};  cEnt = zeros(0,1);  cName = {};
+nEntTagAny = 0;  nCompTagAny = 0;  nHdrLines = 0;
+firstStepLine = '';
 while true
     ln = fgetl(fid);
     if ~ischar(ln), break; end
-
+    nHdrLines = nHdrLines + 1;
     if ~isempty(regexp(ln, '^\s*<Step[\s>]', 'once'))
-        foundStep = true;
-        nStepTags = 1;
-        stepTypes = [stepTypes, getStepTypes(ln)];  %#ok<AGROW>
+        firstStepLine = ln;
         break
-    elseif ~isempty(regexp(ln, '^\s*<Entity[\s>]', 'once'))
+    end
+    nEntTagAny  = nEntTagAny  + numel(strfind(ln, '<Entity'));
+    nCompTagAny = nCompTagAny + numel(strfind(ln, '<Component'));
+    if ~isempty(regexp(ln, '^\s*<Entity[\s>]', 'once'))
         a = parseAttrs(ln);
-        entAttrs{end+1} = a;                                   %#ok<AGROW>
         nm = getAttr(a, entAttr, '');
         if isempty(nm), nm = getAttr(a, 'name', ''); end
-        if isempty(nm), nm = sprintf('Entity%d', numel(entAttrs)); end
-        entRawName{end+1} = nm;                                %#ok<AGROW>
+        if isempty(nm), nm = sprintf('Entity%d', numel(entNames)+1); end
+        entNames{end+1} = nm;                                   %#ok<AGROW>
     elseif ~isempty(regexp(ln, '^\s*<Component[\s>]', 'once'))
-        if isempty(entAttrs)      % component before any entity: park it
-            entAttrs{1} = struct();
-            entRawName{1} = 'Unassigned';
-        end
+        if isempty(entNames), entNames{1} = 'Unassigned'; end
         a = parseAttrs(ln);
-        cEnt(end+1, 1)  = numel(entAttrs);                     %#ok<AGROW>
+        cEnt(end+1, 1)  = numel(entNames);                      %#ok<AGROW>
         cName{end+1, 1} = getAttr(a, 'name', sprintf('Var%d', numel(cEnt))); %#ok<AGROW>
-        cUnit{end+1, 1} = getAttr(a, 'unit', '');              %#ok<AGROW>
     end
 end
-
 nVars = numel(cName);
 if nVars == 0
-    error('readAdamsRes:noComponents', ...
-        'No <Component ...> lines found in the header of %s.', file);
+    error('diagnoseAdamsRes:noComponents', 'No <Component> lines found in the header.');
 end
-if ~foundStep
-    error('readAdamsRes:noSteps', ...
-        'Header found (%d variables) but no <Step ...> block follows.', nVars);
+if isempty(firstStepLine)
+    error('diagnoseAdamsRes:noSteps', 'No <Step> block found after the header.');
 end
+labels = strcat(entNames(cEnt).', '.', cName);   % "Entity.Component"
 
-if verbose
-    fprintf('Header: %d entities, %d variables.\n', numel(entAttrs), nVars);
-    fn = fieldnames(entAttrs{1});
-    fprintf('  Entity attributes available (first entity): %s\n', strjoin(fn.', ', '));
-    fprintf('  Entity name taken from attribute "%s". Use ''EntityAttribute'' to change.\n', entAttr);
-end
-
-% ---------------------------------------------------------------- data
+%% ------------------------------------------------------- scan the blocks
 chunkChars = 16e6;
-parts = {};
-carry = '';
+carry = [firstStepLine, char(10)];
+C = {}; F = {}; L = {}; B = {}; K = {}; T = {};
 while ~feof(fid)
     buf = [carry, fread(fid, chunkChars, '*char')'];
-    k = find(buf == '>', 1, 'last');       % cut right after a complete tag,
-    if isempty(k)                          % so no number/tag is ever split
+    idx = regexp(buf, '<Step[\s>]');
+    if numel(idx) < 2
         carry = buf;
         continue
     end
-    carry = buf(k+1:end);
-    body = buf(1:k);
-    nStepTags = nStepTags + numel(regexp(body, '<Step[\s>]'));
-    stepTypes = [stepTypes, getStepTypes(body)];                %#ok<AGROW>
-    parts{end+1} = scanNumbers(body);                           %#ok<AGROW>
+    cut   = idx(end);
+    carry = buf(cut:end);                       % last block may be incomplete
+    [c, f, l, b, k, t] = scanBlocks(buf(1:cut-1));
+    C{end+1} = c;  F{end+1} = f;  L{end+1} = l;                 %#ok<AGROW>
+    B{end+1} = b;  K{end+1} = k;  T{end+1} = t;                 %#ok<AGROW>
 end
-if ~isempty(strtrim(carry))
-    parts{end+1} = scanNumbers(carry);
-end
-v = vertcat(parts{:});
-clear parts
+[c, f, l, b, k, t] = scanBlocks(carry);         % final block
+C{end+1} = c;  F{end+1} = f;  L{end+1} = l;
+B{end+1} = b;  K{end+1} = k;  T{end+1} = t;
 
-if isempty(v)
-    error('readAdamsRes:noData', 'No numeric data found after the header.');
+counts    = vertcat(C{:});
+firstVal  = vertcat(F{:});
+lastVal   = vertcat(L{:});
+unparsed  = vertcat(B{:});
+closed    = vertcat(K{:});
+blockType = vertcat(T{:});
+nBlocks   = numel(counts);
+stepTypes = unique(blockType);
+total     = sum(counts);
+
+%% ------------------------------------------------------------- report
+ln1 = repmat('-', 1, 64);
+fprintf('\n%s\nDiagnosis of %s\n%s\n', ln1, file, ln1);
+fprintf('Header : %d lines, %d entities, %d <Component> lines recognised -> %d variables per step expected\n', ...
+        nHdrLines, numel(entNames), nVars, nVars);
+if nCompTagAny ~= nVars
+    fprintf('         WARNING: %d "<Component" strings appear in the header but %d were recognised.\n', ...
+            nCompTagAny, nVars);
+    fprintf('         Some component tags may not sit at the start of a line or are formatted differently.\n');
+end
+fprintf('Data   : %d <Step> blocks, %d numbers in total (%.1f per block on average)\n', ...
+        nBlocks, total, total / nBlocks);
+fprintf('         step types: %s\n', strjoin(cellfun(@(s) ['"' s '"'], stepTypes(:).', 'UniformOutput', false), ', '));
+fprintf('         readAdamsRes would compute floor(%d / %d) = %d steps, but there are %d blocks.\n', ...
+        total, nVars, floor(total / nVars), nBlocks);
+
+% distribution of block lengths
+[uc, ~, ic] = unique(counts);
+nPer   = accumarray(ic, 1);
+firstAt = arrayfun(@(q) find(ic == q, 1), (1:numel(uc))');
+[~, ord] = sort(nPer, 'descend');
+fprintf('\nValues per block (expected %d):\n', nVars);
+fprintf('  %10s  %10s  %12s\n', 'values', '#blocks', 'first block');
+for q = ord(1:min(12, numel(ord))).'
+    mark = '';
+    if uc(q) == nVars, mark = '  <- matches header'; end
+    fprintf('  %10d  %10d  %12d%s\n', uc(q), nPer(q), firstAt(q), mark);
+end
+if numel(uc) > 12
+    fprintf('  ... %d more distinct lengths not shown\n', numel(uc) - 12);
 end
 
-nSteps = floor(numel(v) / nVars);
-if mod(numel(v), nVars) ~= 0
-    warning('readAdamsRes:ragged', ...
-        ['%d values is not a multiple of %d variables. The last incomplete ' ...
-         'step (%d values) is dropped. Truncated run, or the header does not ' ...
-         'list every variable.'], numel(v), nVars, mod(numel(v), nVars));
-end
-X = reshape(v(1:nSteps*nVars), nVars, nSteps).';   % [nSteps x nVars]
-clear v
-
-stepTypes = unique(stepTypes);
-if nStepTags ~= nSteps
-    warning('readAdamsRes:stepMismatch', ...
-        ['Found %d <Step> blocks but %d x %d values give %d steps. ' ...
-         'The file may mix several step types (%s).'], ...
-        nStepTags, nVars, nSteps, nSteps, strjoin(stepTypes, ', '));
-end
-
-% ---------------------------------------------------------------- names
-nEnt = numel(entAttrs);
-if numel(unique(entRawName)) < nEnt
-    warning('readAdamsRes:dupEntity', ...
-        'Some entities share the same name; suffixes _1, _2... were added.');
-end
-entField = uniqueNames(entRawName);
-
-compField = cell(nVars, 1);
-for e = 1:nEnt
-    idx = find(cEnt == e);
-    if ~isempty(idx)
-        compField(idx) = uniqueNames(cName(idx));
+if numel(stepTypes) > 1
+    fprintf('\nBy step type:\n');
+    for q = 1:numel(stepTypes)
+        m = strcmp(blockType, stepTypes{q});
+        ulen = unique(counts(m));
+        fprintf('  "%s": %d blocks, lengths: %s\n', stepTypes{q}, sum(m), ...
+                strjoin(arrayfun(@num2str, ulen(1:min(8,end)).', 'UniformOutput', false), ', '));
     end
 end
 
-% ---------------------------------------------------------------- output
-data = struct();
-for k = 1:nVars
-    data.(entField{cEnt(k)}).(compField{k}) = X(:, k);
+%% ------------------------------------------------------------- verdict
+isBad   = counts ~= nVars;
+badIdx  = find(isBad);
+bodyCnt = counts;
+if nBlocks > 1, bodyCnt = counts(1:end-1); end
+Ldom    = mode(bodyCnt);                 % typical block length
+lastCnt = counts(end);
+
+fprintf('\nWhat is going on:\n');
+verdict = '';
+
+if Ldom ~= nVars
+    % ---- header and data disagree for the whole file --------------------
+    extra = Ldom - nVars;
+    if extra > 0
+        verdict = 'extra values per step';
+        fprintf('  * Almost every block holds %d values, but the header lists %d variables.\n', Ldom, nVars);
+        fprintf('    -> %d EXTRA value(s) per step that the header does not describe.\n', extra);
+    else
+        verdict = 'fewer values per step';
+        fprintf('  * Almost every block holds %d values, but the header lists %d variables.\n', Ldom, nVars);
+        fprintf('    -> %d value(s) per step are LISTED in the header but NOT WRITTEN.\n', -extra);
+    end
+    sel = counts == Ldom;
+    fv = firstVal(sel);  lv = lastVal(sel);
+    if extra > 0 && numel(fv) > 1 && all(diff(fv) >= 0) && fv(end) > fv(1)
+        fprintf('    The FIRST value of each step increases monotonically (%g -> %g):\n', fv(1), fv(end));
+        fprintf('    it looks like a leading time/step stamp that is not in the header.\n');
+    end
+    if extra > 0 && numel(lv) > 1 && all(diff(lv) >= 0) && lv(end) > lv(1)
+        fprintf('    The LAST value of each step increases monotonically (%g -> %g):\n', lv(1), lv(end));
+        fprintf('    it looks like a trailing time/step stamp that is not in the header.\n');
+    end
+    if Ldom == nCompTagAny
+        fprintf('    The block length equals the number of "<Component" strings (%d): the header parser\n', nCompTagAny);
+        fprintf('    is missing some component tags (different layout?).\n');
+    end
+    if extra > 0 && extra == numel(entNames)
+        fprintf('    The number of extra values equals the number of entities (%d).\n', extra);
+    end
+    fprintf('    All values in readAdamsRes are misaligned in this case: do NOT trust that output.\n');
+
+elseif isempty(badIdx)
+    verdict = 'all blocks fine';
+    fprintf('  * Every block has exactly %d values: the file is consistent with its header.\n', nVars);
+    fprintf('    The warnings should not have appeared: check you ran this on the same file.\n');
+
+elseif numel(badIdx) == 1 && badIdx == nBlocks && lastCnt < nVars
+    % ---- classic truncated file -----------------------------------------
+    verdict = 'truncated last block';
+    miss = nVars - lastCnt;
+    fprintf('  * The file is fine until the LAST block (#%d), which holds only %d of %d values.\n', ...
+            nBlocks, lastCnt, nVars);
+    fprintf('    -> %d value(s) missing. The run was probably interrupted or the file was cut\n', miss);
+    fprintf('       (solver crash, killed job, file copied while still being written).\n');
+    if ~closed(end)
+        fprintf('    The last block is also missing its closing </Step> tag, which supports this.\n');
+    end
+    if lastCnt == 0
+        fprintf('    The file ends right after an empty <Step> tag.\n');
+    else
+        fprintf('    The first missing variable is #%d: %s\n', lastCnt + 1, labels{lastCnt + 1});
+        fprintf('    Missing variables: %s', strjoin(labels(lastCnt+1 : min(nVars, lastCnt+8)).', ', '));
+        if miss > 8, fprintf(', ... (%d more)', miss - 8); end
+        fprintf('\n');
+    end
+    fprintf('    Both warnings are explained by this one incomplete block; all complete steps are valid,\n');
+    fprintf('    and readAdamsRes already drops the incomplete one.\n');
+
+else
+    % ---- irregular blocks inside the file -------------------------------
+    verdict = 'irregular blocks';
+    nShow = min(10, numel(badIdx));
+    fprintf('  * Typical block length matches the header (%d), but %d block(s) differ.\n', nVars, numel(badIdx));
+    fprintf('    First deviating blocks:\n');
+    fprintf('      block %7d : %d values (%+d)\n', [badIdx(1:nShow).'; counts(badIdx(1:nShow)).'; (counts(badIdx(1:nShow)) - nVars).']);
+    if numel(badIdx) > nShow, fprintf('      ... %d more\n', numel(badIdx) - nShow); end
+    if all(counts(badIdx) == 0)
+        fprintf('    Those blocks are empty.\n');
+    end
+    fprintf('    readAdamsRes concatenates all numbers, so every step AFTER block %d is misaligned.\n', badIdx(1));
+    fprintf('    Possibilities: restart/discontinuity written with a different layout, a second\n');
+    fprintf('    analysis appended to the same file, or a corrupted region.\n');
 end
 
-varNames = uniqueNames(strcat(entField(cEnt), '_', compField));
-T = array2table(X, 'VariableNames', varNames(:).');
-try
-    T.Properties.VariableUnits = cUnit(:).';
-catch
-    % older releases: units simply stay in res.info
+if any(unparsed)
+    fprintf('  * %d block(s) contain text that is not a number (first: block %d).\n', ...
+            sum(unparsed), find(unparsed, 1));
 end
+if any(~closed(1:end-1))
+    fprintf('  * %d block(s) are not closed by a </Step> tag (first: block %d).\n', ...
+            sum(~closed(1:end-1)), find(~closed(1:end-1), 1));
+end
+fprintf('%s\nDone in %.1f s.\n\n', ln1, toc(t0));
 
-res.data  = data;
-res.table = T;
-res.info  = struct( ...
-    'file',            file, ...
-    'nSteps',          nSteps, ...
-    'nVars',           nVars, ...
-    'entityOfVar',     {entField(cEnt)}, ...
-    'componentOfVar',  {compField}, ...
-    'tableName',       {varNames(:)}, ...
-    'unit',            {cUnit}, ...
-    'stepTypes',       {stepTypes}, ...
-    'entityAttributes',{entAttrs});
+%% ---------------------------------------------------------------- output
+d = struct('file', file, 'nVars', nVars, 'nBlocks', nBlocks, 'counts', counts, ...
+           'stepTypes', {stepTypes}, 'blockType', {blockType}, ...
+           'firstValue', firstVal, 'lastValue', lastVal, 'badBlocks', badIdx, ...
+           'verdict', verdict, 'labels', {labels}, ...
+           'nEntityTags', nEntTagAny, 'nComponentTags', nCompTagAny);
 
-if verbose
-    fprintf('Read %d steps x %d variables in %.2f s.\n', nSteps, nVars, toc(t0));
+if doPlot
+    figure('Name', 'Adams .res block lengths');
+    plot(counts, '.-'); hold on
+    plot([1 nBlocks], [nVars nVars], 'r--');   % red line = header count
+    grid on; xlabel('block (step) number'); ylabel('values in block');
+    title(strrep(file, '_', '\_'));
 end
 end
 
 
 % ======================================================== local functions
+function [cnt, fv, lv, bad, closed, typ] = scanBlocks(txt)
+% One entry per <Step ...> block found in txt (txt starts at a <Step tag)
+tags  = regexp(txt, '<Step(?=[\s>])[^>]*>', 'match');
+parts = regexp(txt, '<Step(?=[\s>])[^>]*>', 'split');
+parts = parts(2:end);
+n = numel(tags);
+cnt = zeros(n, 1);  fv = nan(n, 1);  lv = nan(n, 1);
+bad = false(n, 1);  closed = false(n, 1);  typ = cell(n, 1);
+for i = 1:n
+    s = regexprep(parts{i}, '<[^>]*>', ' ');
+    [v, ~, ~, nxt] = sscanf(s, '%f');
+    rest = strtrim(s(min(nxt, numel(s)+1):end));
+    if ~isempty(rest)                           % Fortran-style exponents?
+        s2 = regexprep(s, '(\d)[dD]([+-]?\d)', '$1e$2');
+        [v, ~, ~, nxt] = sscanf(s2, '%f');
+        rest = strtrim(s2(min(nxt, numel(s2)+1):end));
+    end
+    bad(i) = ~isempty(rest);
+    cnt(i) = numel(v);
+    if ~isempty(v), fv(i) = v(1); lv(i) = v(end); end
+    closed(i) = ~isempty(strfind(parts{i}, '</Step>'));
+    tk = regexp(tags{i}, 'type\s*=\s*"([^"]*)"', 'tokens', 'once');
+    if isempty(tk), typ{i} = ''; else, typ{i} = tk{1}; end
+end
+end
+
 function a = parseAttrs(line)
-% All  key="value"  pairs of one tag line -> struct
 tok = regexp(line, '([\w:.-]+)\s*=\s*"([^"]*)"', 'tokens');
 a = struct();
 for i = 1:numel(tok)
@@ -217,35 +295,4 @@ if isfield(a, key) && ~isempty(a.(key))
 else
     s = fallback;
 end
-end
-end
-
-function t = getStepTypes(txt)
-tok = regexp(txt, '<Step\b[^>]*?\btype\s*=\s*"([^"]*)"', 'tokens');
-t = [tok{:}];
-if isempty(t), t = {}; end
-end
-
-function v = scanNumbers(txt)
-% Strip tags, then read every number in one go
-s = regexprep(txt, '<[^>]*>', ' ');
-[v, ~, ~, nxt] = sscanf(s, '%f');
-if ~isempty(strtrim(s(min(nxt, numel(s)+1):end)))
-    % try Fortran-style exponents (1.0D+00) before giving up
-    s = regexprep(s, '(\d)[dD]([+-]?\d)', '$1e$2');
-    [v, ~, ~, nxt] = sscanf(s, '%f');
-    rest = strtrim(s(min(nxt, numel(s)+1):end));
-    if ~isempty(rest)
-        error('readAdamsRes:parse', ...
-            'Could not read a number near: "%s"', rest(1:min(40, numel(rest))));
-    end
-end
-end
-
-function out = uniqueNames(raw)
-% valid MATLAB identifiers, unique, within namelengthmax
-raw = raw(:);
-nm = matlab.lang.makeValidName(raw);
-nm = cellfun(@(s) s(1:min(end, namelengthmax)), nm, 'UniformOutput', false);
-out = matlab.lang.makeUniqueStrings(nm, {}, namelengthmax);
 end
