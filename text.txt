@@ -1,1 +1,301 @@
+function res = reakel(geomFile, flexFile, outFile, sobiFile)
+%REAKEL  Landing gear attachment loads including elastic deflection.
+%   MATLAB translation of the F77 program REAKEL (K. Kainz, 1991).
+%
+%   reakel() uses the same file names as the Fortran code.
+%   res = reakel(...) also returns the results (forces in kN, deflections in mm).
+%
+%   geomFile : geometry and load cases        (Fortran unit 12)
+%   flexFile : flexibility matrices           (Fortran unit 14)
+%   outFile  : readable report                (Fortran unit 13)
+%   sobiFile : attachment loads for SOBI plot (Fortran unit 15)
+
+if nargin < 1, geomFile = './reada/efambdlo';       end
+if nargin < 2, flexFile = './fleximat/efamain_pi';  end
+if nargin < 3, outFile  = './writetest/efambdlo';   end
+if nargin < 4, sobiFile = './writesobi/efambdlo';   end
+
+% Actuator loads (all zero in the active Fortran code; older values are
+% commented out there)
+FXXACT = [0; 0; 0];     % forward pintle, point A
+FYYACT = [0; 0; 0];     % aft pintle, point B
+FZZACT = [0; 0; 0];     % sidestay, point C
+
+%% Read geometry and loads
+g = readRecords(geomFile);
+k = 5;                                            % 5 header lines
+k = k+1;  v = fields(g{k}, 2, 10, 6, 4);  A = v(1:3);  B  = v(4:6);
+k = k+1;  v = fields(g{k}, 2, 10, 6, 4);  C = v(1:3);  D  = v(4:6);
+k = k+1;  v = fields(g{k}, 2, 10, 6, 4);  R = v(1:3);  VA = v(4:6);
+
+% Axle load cases (method A)
+k = k+2;                                          % skip 1 line
+ILF1   = fnum(g{k}, 1, 4, 0);
+FAKTAX = fnum(g{k}, 6, 13, 3);
+k = k+4;                                          % 4 header lines
+
+LF = {};
+[ZEIT, S, FXX, FYY, FZZ, RAX, THETA, MXX, MYY, MZZ] = deal(zeros(ILF1,1));
+for i = 1:ILF1
+    k = k+1;                                      % 1st record of the case
+    LF{i,1} = g{k}(1:20); %#ok<AGROW>
+    ZEIT(i) = fnum(g{k}, 21, 28, 5);
+    v = fields(g{k}, 29, 8, 4, 3);
+    S(i) = v(1);  FXX(i) = v(2);  FYY(i) = v(3);  FZZ(i) = v(4);
+    k = k+1;                                      % XE,YE,XEWINK,YEWINK: unused
+end
+FXX = FXX*FAKTAX;  FYY = FYY*FAKTAX;  FZZ = FZZ*FAKTAX;
+
+% Ground load cases (method B)
+k = k+2;                                          % skip 1 line
+ILF2   = fnum(g{k}, 1, 4, 0);
+FAKTBO = fnum(g{k}, 6, 13, 3);
+k = k+4;                                          % 4 header lines
+
+for i = ILF1+1 : ILF1+ILF2
+    k = k+1;
+    ZEIT(i,1) = fnum(g{k}, 2, 9, 5);
+    v = fields(g{k}, 10, 8, 6, 3);
+    S(i,1)   = v(1);  RAX(i,1) = v(2);  THETA(i,1) = v(3);
+    FXX(i,1) = v(4);  FYY(i,1) = v(5);  FZZ(i,1)   = v(6);
+    LF{i,1}  = g{k}(62:81);                       % A24 into CHARACTER*20
+    k = k+1;
+    v = fields(g{k}, 21, 8, 4, 4);                % 4th value (YEWINK) unused
+    MXX(i,1) = v(1);  MYY(i,1) = v(2);  MZZ(i,1) = v(3);
+end
+ib = (ILF1+1 : ILF1+ILF2).';                      % ground case indices
+FXX(ib) = FXX(ib)*FAKTBO;  FYY(ib) = FYY(ib)*FAKTBO;  FZZ(ib) = FZZ(ib)*FAKTBO;
+MXX(ib) = MXX(ib)*FAKTBO;  MYY(ib) = MYY(ib)*FAKTBO;  MZZ(ib) = MZZ(ib)*FAKTBO;
+
+%% Open output files and echo the input
+f13 = fopen(outFile, 'w');   assert(f13 > 0, 'Cannot open %s', outFile);
+c13 = onCleanup(@() fclose(f13));
+f15 = fopen(sobiFile, 'w');  assert(f15 > 0, 'Cannot open %s', sobiFile);
+c15 = onCleanup(@() fclose(f15));
+
+put(f13, '', '', ['   PROGRAMM REAKELAS: FAHRWERKSANSCHLUSSLASTBERECH' ...
+    'NUNG (MIT ELAST. VERF.)'], ['   ' repmat('=',1,70)], '', '');
+
+put(f13, '', '', ' GEOMETRIEBESCHREIBUNG:', [' ' repmat('=',1,22)], '', ...
+    [blanks(25) '  X(MM)    Y(MM)    Z(MM)'], [' ' repmat('-',1,50)]);
+% NOTE: the labels for C and D are swapped, exactly as in the original
+labels = {' LAGER A', ' LAGER B', ' STREBENAUGE D', ' STREBENLAGER C', ...
+          ' RADMITTELPUNKT R', ' ACHSRICHTUNG VA'};
+pts = {A, B, C, D, R, VA};
+for i = 1:6
+    fprintf(f13, '%-24s%9.2f%9.2f%9.2f\n', labels{i}, pts{i});
+end
+
+%% Flexibility matrices
+e = readRecords(flexFile);
+DEFL = zeros(5,1);
+MA   = zeros(3,6,5);
+put(f13, '', '', ' FLEXIBILITAETSMATR. (NUR TRANSLATIONSTEIL)', repmat('=',1,43));
+k = 0;
+for is = 1:5
+    k = k+1;
+    DEFL(is) = fnum(e{k}, 1, 4, 0);
+    put(f13, '', sprintf(' EINFEDERUNG = %#5.0fMM', DEFL(is)), ...
+        [blanks(18) 'M/N' blanks(30) 'M/NM']);
+    for im = 1:3
+        k = k+1;
+        MA(im,:,is) = fields(e{k}, 1, 14, 6, 7).';
+        put(f13, strjoin(arrayfun(@fortE, MA(im,:,is), 'UniformOutput', false), ''));
+    end
+end
+
+%% Table headers
+put(f13, '', '', ' LASTFALLZUORDNUNG:', repmat('=',1,18), '', ' ACHSLASTFAELLE:', ...
+    ' LF  LF-BEZ.    TIME     S(MM)   FNX     FNY     FA          (KN)', ...
+    repmat('-',1,48));
+fprintf(f13, '  FAKTORIERT MIT FAKTAX= %8.3f\n', FAKTAX);
+for i = 1:ILF1
+    fprintf(f13, '%4d   %s%8.5f%8.3f%8.3f%8.3f%8.3f\n', ...
+        i, LF{i}, ZEIT(i), S(i), FXX(i), FYY(i), FZZ(i));
+end
+
+put(f13, '', [' BODENLASTFAELLE: METHODE B           (KN)       ' '    INPUT-DATA     '], ...
+    [' NO   TIME(SEC) S(MM)   R(MM)' '      TH.(DEG)    FXM      FSM     FZM    '], ...
+    repmat('-',1,65));
+fprintf(f13, '  FAKTORIERT MIT FAKTBO= %8.3f\n', FAKTBO);
+for i = ib.'
+    fprintf(f13, '%4d  %8.5f %8.3f %8.3f  %8.3f  %8.3f %8.3f %8.3f %s\n', ...
+        i, ZEIT(i), S(i), RAX(i), THETA(i), FXX(i), FYY(i), FZZ(i), LF{i});
+end
+for i = ib.'
+    fprintf(f13, '%4d  %8.5f  MXX=%8.3f MYY=%8.3f MZZ=%8.3f\n', ...
+        i, ZEIT(i), MXX(i), MYY(i), MZZ(i));
+end
+
+put(f13, '', '', ...
+    [' LAGERREAKTIONEN: (KN)      ' ' AXIALLAST IM LENKER (A-B) NUR DRUCK|'], ...
+    repmat('=',1,22), ...
+    [blanks(12) '    LAGER A' blanks(10) '    LAGER B' blanks(12) ...
+     ' STREBENLAGER C' blanks(17) 'ELAST.VERFORMUNG(MM)'], ...
+    ' ACHTUNG ACHTUNG: LAST VOM FAHRWEK AUF DIE STRUKTUR ', ...
+    '                  ACTUATOR LAST IST BEREITS ADDIERT.', ...
+    [' LF  TIME(SEC)    FAX    FAY    FAZ      FBX    FBY    FBZ' ...
+     '       FCX     FCY     FCZ    STREBE' '           UX      UY     UZ'], ...
+    [' U/C-SYSTEM    LF  TIME(SEC)   FAX    FAY    FAZ     FBX  ' ' FBY     FBZ        FCC '], ...
+    ' LF  TIME(SEC)    UX-U/C  UY-U/C  UZ-U/C', ...
+    [' ' repmat('-',1,110)]);
+
+fprintf(f13, '   0  0.00000 %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f\n', FXXACT, FYYACT);
+fprintf(f13, '   0  0.00000 %7.1f %7.1f %7.1f  \n', FZZACT);
+put(f13, '    REINE ACTUATOR-LAST |||||');
+
+%% Geometry vectors
+% U/C axis system: EX from A to B, EY normal to VA and EX, EZ normal to EX, EY
+EX = B - A;
+EY = cross(VA, EX);
+EZ = cross(EX, EY);
+EX = EX/norm(EX);  EY = EY/norm(EY);  EZ = EZ/norm(EZ);
+VA = VA/norm(VA);
+
+% Shock absorber system
+ELX = [1; 0; -VA(1)/VA(3)];
+ELY = cross(VA, ELX);
+ELX = ELX/norm(ELX);
+ELY = ELY/norm(ELY);
+ELZ = VA;
+TEL = [ELX ELY ELZ];
+
+CE = D - C;  CE = CE/norm(CE);
+RB = B - A;
+RC = C - A;
+
+%% SOBI file header
+put(f15, ' ATTACHM.-LAST-BER.:/caehome/dill/fort_k/attachm_efa_PI/Single_Wheel_TR1_Main/...', ...
+    '', ...
+    ' THE FOLLOWING ATTACHMENT-LOADS ARE STEMMING FROM AXLE-LOADS:', ...
+    '             FWD.-PINTLE  (KN)       AFT.-PINTLE  (KN)        STAY  (kN)', ...
+    ' TIME/NO    LX      LY      LZ      LX      LY      LZ      LX      LY       LZ', ...
+    '  ', sprintf('%4d', ILF1));
+
+%% Loop over all load cases
+n = ILF1 + ILF2;
+res = struct('FA', zeros(n,3), 'FB', zeros(n,3), 'FC', zeros(n,3), ...
+             'defl', zeros(n,3), 'deflUC', zeros(n,3));
+
+for i = 1:n
+    RR = R - A + S(i)*VA;                 % A -> current wheel centre (rigid)
+
+    if i <= ILF1                          % axle loads, shock absorber system
+        FL = TEL*[FXX(i); FYY(i); FZZ(i)];
+        ML = [0; 0; 0];
+    else                                  % ground loads, rotate by theta
+        FAKK = [FXX(i); FYY(i); FZZ(i)];
+        MAKK = [MXX(i)*1000 + FYY(i)*RAX(i)
+                MYY(i)*1000 - FXX(i)*RAX(i)
+                MZZ(i)*1000];
+        th = THETA(i)*pi/180;
+        T  = [cos(th) 0 -sin(th); 0 1 0; sin(th) 0 cos(th)];
+        FL = T*FAKK;
+        ML = T*MAKK;
+    end
+
+    % Interpolate flexibility matrix over shock absorber travel
+    % (extrapolates linearly outside the table, as the original does)
+    if     S(i) <= DEFL(2), m = 2;
+    elseif S(i) <= DEFL(3), m = 3;
+    elseif S(i) <= DEFL(4), m = 4;
+    else,                   m = 5;
+    end
+    f1  = (S(i) - DEFL(m-1))/(DEFL(m) - DEFL(m-1));
+    MAR = (1-f1)*MA(:,:,m-1) + f1*MA(:,:,m);
+
+    % Elastic deflection, A/C system and U/C system
+    ELVF   = MAR(:,1:3)*FL*1e6 + MAR(:,4:6)*ML*1e3;
+    RR     = RR + ELVF;
+    % NOTE: kept as in the original. A global->local transformation would
+    % normally be TEL.'*ELVF
+    ELVFUC = TEL*ELVF;
+
+    % Moment equilibrium about A -> FBY, FBZ, FCC
+    M   = [cross(RB,EY), cross(RB,EZ), cross(RC,CE)];
+    x   = M \ (cross(FL,RR) - ML);
+    FBY = x(1);  FBZ = x(2);  FCC = x(3);
+
+    % Force equilibrium -> axial load and reactions at A
+    FM = -FBY*EY - FBZ*EZ - FCC*CE - FL;
+    y  = [EX EY EZ] \ FM;
+    FAX = max(y(1), 0);                   % axial load taken only in
+    FBX = min(y(1), 0);                   % compression, by A or by B
+    FAY = y(2);  FAZ = y(3);
+
+    fprintf(f13, '  U/C-AXIS-SYST.%4d %8.5f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f\n', ...
+        i, ZEIT(i), FAX, FAY, FAZ, FBX, FBY, FBZ, FCC);
+
+    % Loads from the gear ON the structure, global system, incl. actuator
+    FA = -(FAX*EX + FAY*EY + FAZ*EZ) + FXXACT;
+    FB = -(FBX*EX + FBY*EY + FBZ*EZ) + FYYACT;
+    FC = -(FCC*CE)                   + FZZACT;
+
+    fprintf(f13, ['%4d %8.5f  %7.1f %7.1f %7.1f   %7.1f %7.1f %7.1f   ' ...
+        '%7.1f %7.1f %7.1f %7.1f         %7.2f %7.2f %7.2f\n'], ...
+        i, ZEIT(i), FA, FB, FC, norm(FC), ELVF);
+    fprintf(f13, '%4d %8.5f %7.2f %7.2f %7.2f\n', i, ZEIT(i), ELVFUC);
+
+    if i == ILF1
+        msg = ['    ACHTUNG: NACHFOLGENDE BODENLASTFAELLE (---> ' ...
+               ' METHODE B) SIND MIT  ACTUATOR LAST --------------------'];
+        put(f13, msg, msg);
+    end
+
+    fprintf(f15, '%8.5f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f %7.1f   %s\n', ...
+        ZEIT(i), FA, FB, FC, LF{i});
+    if i == ILF1
+        put(f15, ' THE FOLLOWING ATTACHMENT-LOADS ARE STEMMING FROM GROUND-LOADS:', ...
+            sprintf('%4d', ILF2));
+    end
+
+    res.FA(i,:) = FA;  res.FB(i,:) = FB;  res.FC(i,:) = FC;
+    res.defl(i,:) = ELVF;  res.deflUC(i,:) = ELVFUC;
+end
+end
+
+%% ---------------------------------------------------------------------------
+function L = readRecords(file)
+% Read a text file into a cell array of lines, blank-padded to >= 100 chars
+assert(isfile(file), 'File not found: %s', file);
+L = regexp(fileread(file), '\r?\n', 'split');
+L = cellfun(@(s) sprintf('%-100s', s), L, 'UniformOutput', false);
+end
+
+function v = fnum(line, c1, c2, d)
+% Fortran Fw.d input: blank = 0, implied decimals if no point is given
+s = strrep(upper(line(c1:c2)), ' ', '');
+if isempty(s), v = 0; return, end
+s = strrep(s, 'D', 'E');
+v = str2double(s);
+assert(~isnan(v), 'Cannot read number "%s" in line: %s', s, strtrim(line));
+mant = strtok(s, 'E');
+if ~any(mant == '.'), v = v/10^d; end
+end
+
+function v = fields(line, c1, w, n, d)
+% n consecutive fixed-width fields of width w starting at column c1
+v = zeros(n,1);
+for j = 1:n
+    a = c1 + (j-1)*w;
+    v(j) = fnum(line, a, a+w-1, d);
+end
+end
+
+function s = fortE(x)
+% Fortran E12.4 style: 0.dddd E+ee
+if x == 0
+    m = 0;  p = 0;
+else
+    p = floor(log10(abs(x))) + 1;
+    m = x/10^p;
+    if round(abs(m)*1e4) >= 1e4, m = m/10;  p = p+1; end
+end
+s = sprintf('%12s', sprintf('%.4fE%+03d', m, p));
+end
+
+function put(fid, varargin)
+% Write each argument as one line
+fprintf(fid, '%s\n', varargin{:});
+end
 
